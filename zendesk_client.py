@@ -23,7 +23,9 @@ from tenacity import (
     retry_if_exception,
 )
 
+from auth_providers import AuthProvider, ReauthorizationRequired, build_auth_provider
 from config import settings
+from redaction import redact_value
 
 logger = structlog.get_logger()
 
@@ -66,15 +68,19 @@ class ZendeskError(Exception):
     Custom exception for Zendesk API errors.
 
     Attributes:
-        status  - HTTP status code (e.g. 401, 403, 404, 429, 500)
-        message - Human-readable error description
-        hint    - Actionable suggestion for resolving the error
+        status     - HTTP status code (e.g. 401, 403, 404, 429, 500)
+        message    - Human-readable error description
+        hint       - Actionable suggestion for resolving the error
+        error_type - Stable machine-readable label surfaced as the tool
+                     error envelope's `"type"` field. Defaults to
+                     `"zendesk_error"`.
     """
 
-    def __init__(self, status: int, message: str, hint: str = ""):
+    def __init__(self, status: int, message: str, hint: str = "", error_type: str = "zendesk_error"):
         self.status = status
         self.message = message
         self.hint = hint
+        self.error_type = error_type
         super().__init__(message)
 
 
@@ -89,54 +95,63 @@ def _is_retryable(exc: BaseException) -> bool:
 
 class ZendeskClient:
     """
-    Async HTTP client for the Zendesk API supporting two auth modes:
+    Async HTTP client for the Zendesk API.
 
-    Mode 1 — API Token (simple, no expiry):
-        Uses HTTP Basic Auth with {email}/token as username and API token as password.
+    Authentication is delegated to an `AuthProvider` (see
+    `auth_providers.py`), which owns the mode-specific credential shape:
 
-    Mode 2 — OAuth Bearer Token (recommended for production):
-        Uses Authorization: Bearer {access_token} header.
-        Supports automatic token refresh on 401 if refresh credentials are configured.
+      API Token mode:
+        The provider's `httpx_auth()` returns HTTP Basic Auth credentials
+        (`{email}/token` as username, API token as password), applied once
+        at client construction. `headers()` returns `{}` — no bearer token
+        is ever attached.
 
-    The auth mode is auto-detected from config: if ZD_OAUTH_ACCESS_TOKEN is set,
-    OAuth is used. Otherwise falls back to API token auth.
+      OAuth PKCE mode:
+        The provider's `httpx_auth()` returns `None` — no basic-auth
+        credentials are ever attached. `headers()` is awaited per request
+        and returns an `Authorization: Bearer` header, refreshing the
+        stored token first if it has expired.
+
+    This client no longer knows which mode is active or how refresh works;
+    it just applies `httpx_auth()` once in `open()` and merges
+    `await self._auth.headers()` into every request.
     """
 
-    def __init__(self):
+    def __init__(self, auth: AuthProvider | None = None):
         self.base_url = settings.zendesk_base_url
         self._client: httpx.AsyncClient | None = None
-        self._auth_mode = settings.auth_mode
-        self._access_token = settings.zd_oauth_access_token
-        self._refresh_token = settings.zd_oauth_refresh_token
+        self._auth: AuthProvider = auth if auth is not None else build_auth_provider(settings)
+
+    @property
+    def auth(self) -> AuthProvider:
+        """Public accessor for this client's `AuthProvider` instance.
+
+        Lets startup code call `client.auth.prepare()` on the same
+        provider instance this client applies to every request, instead
+        of constructing a second, separate provider.
+        """
+        return self._auth
 
     async def open(self):
-        """Initialize the async HTTP client with the appropriate auth."""
-        if self._auth_mode == "api_token":
-            email = settings.zd_email
-            token = settings.zd_api_token
-            auth = (f"{email}/token", token)
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                auth=auth,
-                timeout=30.0,
-                headers={"Accept": "application/json"},
-            )
-        else:
-            # OAuth mode — use Bearer token in headers (no httpx auth param)
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=30.0,
-                headers={
-                    "Accept": "application/json",
-                    "Authorization": f"Bearer {self._access_token}",
-                },
-            )
+        """Initialize the async HTTP client using the provider's `httpx_auth()`.
+
+        Assumes `self._auth.prepare()` has already been awaited before
+        this is called.
+        """
+        auth_arg = self._auth.httpx_auth()
+        self._client = httpx.AsyncClient(
+            base_url=self.base_url,
+            auth=auth_arg,
+            timeout=30.0,
+            headers={"Accept": "application/json"},
+        )
 
     async def close(self):
-        """Close the underlying HTTP connection pool. Call on shutdown."""
+        """Close the HTTP connection pool and release the auth provider's resources."""
         if self._client:
             await self._client.aclose()
             self._client = None
+        await self._auth.close()
 
     async def __aenter__(self):
         await self.open()
@@ -145,44 +160,22 @@ class ZendeskClient:
     async def __aexit__(self, *args):
         await self.close()
 
-    async def _refresh_oauth_token(self) -> bool:
-        """
-        Attempt to refresh the OAuth access token using the refresh token.
+    async def _request_headers(self, *, force_refresh: bool = False) -> Dict[str, str]:
+        """Return the provider's per-request headers.
 
-        Returns True if refresh succeeded, False otherwise.
-        On success, updates the client's Authorization header with the new token.
+        Translates `ReauthorizationRequired` into a `ZendeskError` before
+        any request is sent. `force_refresh=True` is used on 401 retries
+        to force a genuinely new credential rather than the same one.
         """
-        if not settings.can_refresh_oauth:
-            return False
-
-        logger.info("oauth_refresh", status="attempting")
         try:
-            async with httpx.AsyncClient(timeout=15.0) as refresh_client:
-                response = await refresh_client.post(
-                    f"{self.base_url}/oauth/tokens",
-                    json={
-                        "grant_type": "refresh_token",
-                        "refresh_token": self._refresh_token,
-                        "client_id": settings.zd_oauth_client_id,
-                        "client_secret": settings.zd_oauth_client_secret,
-                    },
-                    headers={"Content-Type": "application/json"},
-                )
-                if response.status_code != 200:
-                    logger.warning("oauth_refresh", status="failed", code=response.status_code)
-                    return False
-
-                data = response.json()
-                self._access_token = data["access_token"]
-                self._refresh_token = data.get("refresh_token", self._refresh_token)
-
-                # Update the client's default Authorization header
-                self._client.headers["Authorization"] = f"Bearer {self._access_token}"
-                logger.info("oauth_refresh", status="success")
-                return True
-        except Exception as e:
-            logger.error("oauth_refresh", status="error", error=str(e))
-            return False
+            return await self._auth.headers(force_refresh=force_refresh)
+        except ReauthorizationRequired as exc:
+            raise ZendeskError(
+                401,
+                f"OAuth reauthorization required: {redact_value(str(exc))}",
+                "Run oauth_authorize.py to reauthorize",
+                error_type="reauthorization_required",
+            ) from exc
 
     def _validate_path(self, path: str) -> None:
         """
@@ -212,61 +205,52 @@ class ZendeskClient:
         reraise=True,
     )
     async def get(self, path: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        """
-        Send a GET request to the Zendesk API.
+        """Send a GET request to the Zendesk API.
 
-        If using OAuth and a 401 is received, attempts to refresh the token
-        and retry the request once before raising an error.
-
-        Retry behavior:
-            Retries up to 3 times with exponential backoff on 429 and 5xx.
+        On a 401, retries once with a forced credential refresh. Retries
+        up to 3 times with exponential backoff on 429 and 5xx.
         """
         self._validate_path(path)
+        headers = await self._request_headers()
         try:
-            response = await self._client.get(path, params=params)
+            response = await self._client.get(path, params=params, headers=headers)
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After", "60")
                 raise ZendeskError(429, "Rate limit exceeded", f"Retry after {retry_after} seconds")
-            # On 401 with OAuth, attempt token refresh and retry once
-            if response.status_code == 401 and self._auth_mode == "oauth":
-                if await self._refresh_oauth_token():
-                    response = await self._client.get(path, params=params)
-                    response.raise_for_status()
-                    return response.json()
+            if response.status_code == 401:
+                headers = await self._request_headers(force_refresh=True)
+                response = await self._client.get(path, params=params, headers=headers)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as e:
             raise self._map_http_error(e)
         except httpx.RequestError as e:
-            raise ZendeskError(500, f"Request failed: {str(e)}", "Check network connectivity")
+            raise ZendeskError(500, f"Request failed: {redact_value(str(e))}", "Check network connectivity")
 
     async def post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Send a POST request to the Zendesk API (used for creating resources).
-        Handles OAuth token refresh on 401.
-        Not retried automatically to avoid creating duplicate resources.
+        """Send a POST request to the Zendesk API (used for creating resources).
+
+        On a 401, retries once with a forced credential refresh. Not
+        retried on 429/5xx to avoid creating duplicate resources.
         """
         self._validate_path(path)
+        headers = await self._request_headers()
+        headers["Content-Type"] = "application/json"
         try:
-            response = await self._client.post(
-                path,
-                json=body,
-                headers={"Content-Type": "application/json"},
-            )
+            response = await self._client.post(path, json=body, headers=headers)
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After", "60")
                 raise ZendeskError(429, "Rate limit exceeded", f"Retry after {retry_after} seconds")
-            if response.status_code == 401 and self._auth_mode == "oauth":
-                if await self._refresh_oauth_token():
-                    response = await self._client.post(path, json=body, headers={"Content-Type": "application/json"})
-                    response.raise_for_status()
-                    return response.json()
+            if response.status_code == 401:
+                headers = await self._request_headers(force_refresh=True)
+                headers["Content-Type"] = "application/json"
+                response = await self._client.post(path, json=body, headers=headers)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as e:
             raise self._map_http_error(e)
         except httpx.RequestError as e:
-            raise ZendeskError(500, f"Request failed: {str(e)}", "Check network connectivity")
+            raise ZendeskError(500, f"Request failed: {redact_value(str(e))}", "Check network connectivity")
 
     @retry(
         stop=stop_after_attempt(3),
@@ -275,47 +259,55 @@ class ZendeskClient:
         reraise=True,
     )
     async def put(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Send a PUT request to the Zendesk API (used for ticket updates).
+        """Send a PUT request to the Zendesk API (used for ticket updates).
 
-        Args:
-            path - API endpoint path (e.g. '/api/v2/tickets/123.json')
-            body - JSON body to send (e.g. {"ticket": {"status": "solved"}})
-
-        Returns:
-            Dictionary containing the updated ticket data.
-
-        Raises:
-            ZendeskError on authentication, permission, or network errors.
-
-        Retry behavior:
-            Retries on 429 (rate limit) and 5xx only. This is safe for PUT
-            because Zendesk ticket updates are idempotent (setting status to
-            'solved' twice has the same effect as once).
+        On a 401, retries once with a forced credential refresh. Retries
+        on 429/5xx, which is safe since ticket updates are idempotent.
         """
         self._validate_path(path)
+        headers = await self._request_headers()
+        headers["Content-Type"] = "application/json"
         try:
-            response = await self._client.put(
-                path,
-                json=body,
-                headers={"Content-Type": "application/json"},
-            )
+            response = await self._client.put(path, json=body, headers=headers)
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After", "60")
                 raise ZendeskError(429, "Rate limit exceeded", f"Retry after {retry_after} seconds")
-            if response.status_code == 401 and self._auth_mode == "oauth":
-                if await self._refresh_oauth_token():
-                    response = await self._client.put(path, json=body, headers={"Content-Type": "application/json"})
-                    response.raise_for_status()
-                    data = response.json()
-                    return {"ticket": data.get("ticket", {})}
+            if response.status_code == 401:
+                headers = await self._request_headers(force_refresh=True)
+                headers["Content-Type"] = "application/json"
+                response = await self._client.put(path, json=body, headers=headers)
             response.raise_for_status()
             data = response.json()
             return {"ticket": data.get("ticket", {})}
         except httpx.HTTPStatusError as e:
             raise self._map_http_error(e)
         except httpx.RequestError as e:
-            raise ZendeskError(500, f"Request failed: {str(e)}", "Check network connectivity")
+            raise ZendeskError(500, f"Request failed: {redact_value(str(e))}", "Check network connectivity")
+
+    async def delete(self, path: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        """Send a DELETE request to the Zendesk API (e.g. removing ticket tags).
+
+        On a 401, retries once with a forced credential refresh. Not
+        retried on 429/5xx, matching `post`.
+        """
+        self._validate_path(path)
+        headers = await self._request_headers()
+        headers["Content-Type"] = "application/json"
+        try:
+            response = await self._client.request("DELETE", path, json=body, headers=headers)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After", "60")
+                raise ZendeskError(429, "Rate limit exceeded", f"Retry after {retry_after} seconds")
+            if response.status_code == 401:
+                headers = await self._request_headers(force_refresh=True)
+                headers["Content-Type"] = "application/json"
+                response = await self._client.request("DELETE", path, json=body, headers=headers)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            raise self._map_http_error(e)
+        except httpx.RequestError as e:
+            raise ZendeskError(500, f"Request failed: {redact_value(str(e))}", "Check network connectivity")
 
     @staticmethod
     def _map_http_error(e: httpx.HTTPStatusError) -> ZendeskError:
@@ -328,7 +320,7 @@ class ZendeskClient:
         elif status == 404:
             return ZendeskError(404, "Resource not found", "Check ticket ID or query")
         else:
-            return ZendeskError(status, str(e), "")
+            return ZendeskError(status, redact_value(str(e)), "")
 
 
 # Module-level singleton client instance, shared across all tool functions.

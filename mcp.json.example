@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "zendesk-stdio": {
-      "command": "./venv/bin/python3",
+      "command": "./.venv/bin/python3",
       "args": ["./mcp_server.py"],
       "autoApprove": [
         "count_tickets",
@@ -27,7 +27,7 @@
       ]
     },
     "zendesk-sse": {
-      "url": "http://localhost:8080/sse",
+      "url": "http://localhost:8998/sse",
       "autoApprove": [
         "count_tickets",
         "search_tickets",

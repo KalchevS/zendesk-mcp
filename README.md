@@ -69,11 +69,17 @@ Connect your AI assistant to Zendesk and ask things like:
 
 ### 1. Install
 
+**macOS / Linux:**
 ```bash
-git clone https://github.com/kalchevs/zendesk-mcp.git
-cd zendesk-mcp
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
@@ -92,16 +98,27 @@ ZD_EMAIL=agent@company.com
 ZD_API_TOKEN=your-token-here
 ```
 
-**Option B — OAuth Bearer Token (recommended for production):**
+**Option B — OAuth 2.0 Authorization Code + PKCE (public client, recommended for production):**
 ```env
 ZD_SUBDOMAIN=your-company
-ZD_OAUTH_ACCESS_TOKEN=your-access-token
-ZD_OAUTH_REFRESH_TOKEN=your-refresh-token
-ZD_OAUTH_CLIENT_ID=your-client-id
-ZD_OAUTH_CLIENT_SECRET=your-client-secret
+ZD_OAUTH_CLIENT_ID=your-oauth-client-id
+ZD_OAUTH_REDIRECT_URI=http://localhost:8765/callback
+ZD_OAUTH_SCOPE=read write
+# ZD_OAUTH_TOKEN_STORE defaults to ~/.config/zendesk-mcp/oauth_token.json
 ```
 
-OAuth tokens are refreshed automatically when they expire (401 → refresh → retry). If only `ZD_OAUTH_ACCESS_TOKEN` is set without refresh credentials, the server works until the token expires.
+Then run the one-time authorization CLI:
+
+```bash
+./oauth_authorize.sh        # macOS/Linux
+.\oauth_authorize.ps1        # Windows
+```
+
+Both launchers resolve this project's own `.venv` automatically, so you don't need to activate it first (running `python oauth_authorize.py` directly will fail with `ModuleNotFoundError: No module named 'httpx'` unless your venv is already active — use the launcher script, or run `source .venv/bin/activate && python3 oauth_authorize.py` yourself). It prints an authorization URL to open in your browser, receives the callback automatically (or prompts you to paste it), exchanges the code, and stores the resulting credentials. No client secret is ever required or stored.
+
+OAuth access tokens are refreshed automatically before they expire, using the stored refresh token — no client secret is ever sent. If the refresh token itself becomes invalid or missing, the server reports that reauthorization is required; re-run `./oauth_authorize.sh` (or `.\oauth_authorize.ps1` on Windows) to fix it.
+
+Configuring both Option A and Option B at the same time is a configuration error — the server reports the conflict and refuses to start.
 
 ### 3. Connect to your AI client
 
@@ -121,7 +138,7 @@ Create `.kiro/settings/mcp.json` in your workspace root:
 {
   "mcpServers": {
     "zendesk": {
-      "command": "./venv/bin/python3",
+      "command": "./.venv/bin/python3",
       "args": ["./mcp_server.py"],
       "autoApprove": [
         "count_tickets",
@@ -151,7 +168,7 @@ cp mcp.json.example .kiro/settings/mcp.json
 {
   "mcpServers": {
     "zendesk": {
-      "url": "http://localhost:8080/sse"
+      "url": "http://localhost:8998/sse"
     }
   }
 }
@@ -184,7 +201,7 @@ Add to your Claude Code MCP configuration (`~/.claude/mcp.json` or project-level
 {
   "mcpServers": {
     "zendesk": {
-      "command": "/path/to/zendesk-mcp/venv/bin/python3",
+      "command": "/path/to/zendesk-mcp/.venv/bin/python3",
       "args": ["/path/to/zendesk-mcp/mcp_server.py"]
     }
   }
@@ -196,7 +213,7 @@ Add to your Claude Code MCP configuration (`~/.claude/mcp.json` or project-level
 {
   "mcpServers": {
     "zendesk": {
-      "url": "http://localhost:8080/sse"
+      "url": "http://localhost:8998/sse"
     }
   }
 }
@@ -206,7 +223,9 @@ Add to your Claude Code MCP configuration (`~/.claude/mcp.json` or project-level
 
 ### Claude Desktop
 
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+**macOS:**
+
+Edit `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
 ```json
 {
@@ -221,11 +240,26 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) o
 
 The `run_mcp.sh` wrapper auto-detects its directory, so it works regardless of Claude Desktop's working directory.
 
+**Windows:**
+
+Edit `%APPDATA%\Claude\claude_desktop_config.json`, using the included `run_mcp.ps1` launcher (the PowerShell equivalent of `run_mcp.sh`):
+
+```json
+{
+  "mcpServers": {
+    "zendesk": {
+      "command": "powershell.exe",
+      "args": ["-ExecutionPolicy", "Bypass", "-File", "C:\\path\\to\\zendesk-mcp\\run_mcp.ps1"]
+    }
+  }
+}
+```
+
 ### Cursor / Windsurf / Other MCP Clients
 
 Any client that supports the MCP protocol works. Use either:
-- **Stdio**: point to `./venv/bin/python3` with args `["./mcp_server.py"]`
-- **SSE**: connect to `http://localhost:8080/sse` (requires Docker or `python3 mcp_server_http.py` running)
+- **Stdio**: point to `./.venv/bin/python3` with args `["./mcp_server.py"]`
+- **SSE**: connect to `http://localhost:8998/sse` (requires Docker or `python3 mcp_server_http.py` running)
 
 ---
 
@@ -238,7 +272,18 @@ Run as a remote HTTP/SSE server:
 docker compose up -d --build
 
 # Health check
-curl http://localhost:8080/health
+curl http://localhost:8998/health
+```
+
+Credentials are supplied at runtime, not baked into the image. `docker-compose.yml` already reads `.env` via `env_file:`; if you use `docker run` directly instead of Compose, pass `--env-file .env` explicitly.
+
+For OAuth PKCE mode, the Credential_Store must persist across container restarts. Mount a host directory over `/root/.config/zendesk-mcp` (the image's default store path) and run the one-time authorization step against that same mount:
+
+```bash
+docker run --rm -it -v $(pwd)/oauth_data:/root/.config/zendesk-mcp \
+  --env-file .env zendesk-mcp python oauth_authorize.py
+docker run -p 8998:8998 -v $(pwd)/oauth_data:/root/.config/zendesk-mcp \
+  --env-file .env zendesk-mcp
 ```
 
 Then connect clients using the SSE URL:
@@ -246,7 +291,7 @@ Then connect clients using the SSE URL:
 {
   "mcpServers": {
     "zendesk": {
-      "url": "http://localhost:8080/sse"
+      "url": "http://localhost:8998/sse"
     }
   }
 }
@@ -286,12 +331,23 @@ type:ticket "exact phrase"                          # Text search
 ## Security
 
 - API credentials stay in `.env` (gitignored)
-- Supports both API token and OAuth authentication
-- OAuth tokens are refreshed automatically on expiry — no manual intervention
+- Supports both API token and OAuth 2.0 Authorization Code + PKCE authentication
+- OAuth access tokens are refreshed automatically before expiry using the stored refresh token — no client secret is ever sent or stored, and no manual intervention is needed unless the refresh token itself becomes invalid
+- The OAuth Credential_Store (`ZD_OAUTH_TOKEN_STORE`) is written with owner-only file permissions (mode `0600`, parent directory `0700`) on POSIX filesystems (Linux, macOS). OAuth PKCE mode also runs on Windows, but NTFS ignores POSIX permission bits, so the file is not locked down to the same degree there — the OAuth flow, token refresh, and credential storage all still work, just without the same file-level access restriction
 - Path allowlist prevents access to unauthorized Zendesk endpoints
 - Write tools require explicit approval (not auto-approved)
 - `MASK_ERRORS=true` hides internal error details in production
-- Docker Compose reads `.env` at runtime (credentials not baked into image)
+- Credentials are supplied at runtime (via `.env`/`--env-file`/`env_file:`), never baked into the Docker image; the OAuth Credential_Store is mounted as a volume so refreshed tokens persist across container restarts
+
+## Data Exposure Model
+
+What a Kiro (or other MCP client) user can see and do through this server depends entirely on the credentials configured for the deployment — the server itself adds no additional access control on top of whatever the underlying Zendesk credential is authorized for.
+
+**API-token mode**: one shared `ZD_EMAIL`/`ZD_API_TOKEN` pair is configured per deployment. Every MCP client connected to that server instance acts as that single Zendesk agent — all tool calls (searches, ticket reads, ticket writes) are attributed to that one agent account in Zendesk's own audit trail (e.g. `get_ticket_audits`, comment authorship). There is no per-user scoping at the MCP layer: anyone who can reach the server (locally via stdio, or over the network via the HTTP/SSE transport) can perform any action that shared agent account is permitted to perform in Zendesk.
+
+**OAuth PKCE mode**: each deployment is authorized against a single Zendesk agent's account via `./oauth_authorize.sh` (or `.\oauth_authorize.ps1` on Windows; that agent logs in and approves the authorization request in their own browser). The resulting Credential_Store — and therefore the running server process — is scoped to that one agent's permissions, exactly as in API-token mode. There is no shared secret embedded in the codebase or configuration (no client secret is ever requested or stored), but this is a *credential-handling* improvement, not a *multi-tenancy* one: a single running server process still represents exactly one Zendesk agent identity, not one identity per connecting MCP client. Running the server as multiple agents requires running multiple separate server instances, each authorized against its own Credential_Store.
+
+**What every tool call can reach, regardless of mode**: only the Zendesk REST endpoints in `zendesk_client.py`'s `ALLOWED_PATHS` allowlist are reachable at all (tickets, users, organizations, views, ticket fields, triggers, automations, macros, groups) — no arbitrary Zendesk API path can be constructed by a tool call. Within those endpoints, visibility and write permissions are exactly what the configured Zendesk agent account already has in Zendesk itself (e.g. an agent without access to a given ticket in Zendesk's own permission model will not gain access to it through this server). Write tools (`create_ticket`, `edit_ticket`, `solve_ticket`, `bulk_solve_tickets_by_type`, `add_comment`, `add_ticket_tags`, `remove_ticket_tags`) are excluded from `autoApprove` in `mcp.json.example` by default, requiring explicit per-call approval in the MCP client regardless of auth mode — but this is a client-side approval gate, not a server-side authorization boundary; the server executes any allowlisted-path write tool call it receives.
 
 ## Requirements
 
@@ -299,7 +355,7 @@ type:ticket "exact phrase"                          # Text search
 - Zendesk account with API access
 - One of:
   - API token from Zendesk Admin > Channels > API
-  - OAuth access token (from authorization code or client credentials flow)
+  - OAuth PKCE public client (Client ID + Redirect URI + Scope registered with Zendesk; obtain credentials via `./oauth_authorize.sh` / `.\oauth_authorize.ps1`)
 
 ## License
 

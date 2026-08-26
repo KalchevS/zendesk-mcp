@@ -10,7 +10,7 @@ from datetime import datetime
 
 from zendesk_client import client, ZendeskError
 from config import settings
-from tools import _get_user_name, _zendesk_error_response, search_tickets, get_user
+from tools import _get_users_batch, _zendesk_error_response, search_tickets
 import structlog
 
 logger = structlog.get_logger()
@@ -152,11 +152,16 @@ async def get_agent_performance_today(date: Optional[str] = None) -> Dict[str, A
 
     query = f'type:ticket status:solved updated>={date}'
     try:
-        # Fetch up to 250 tickets across 5 pages
+        # Fetch up to 250 tickets across 5 pages. Per-ticket requester/
+        # assignee names are never used by this tool (only the aggregate
+        # counts and a separate, single batched agent lookup below are),
+        # so name resolution is skipped here (resolve_names=False) --
+        # avoiding up to 250 wasted sequential _get_user_name calls inside
+        # search_tickets that this tool would just throw away.
         all_tickets = []
         page = 1
         while page <= 5:
-            result = await search_tickets(query, page=page, per_page=50)
+            result = await search_tickets(query, page=page, per_page=50, resolve_names=False)
             if "items" not in result or not result["items"]:
                 break
             all_tickets.extend(result["items"])
@@ -176,17 +181,19 @@ async def get_agent_performance_today(date: Optional[str] = None) -> Dict[str, A
                 subject = (ticket.get("subject") or "")[:50]
                 assignee_details[assignee_id].append({"id": ticket["id"], "subject": subject, "tags": ticket.get("tags", [])})
 
-        # Resolve agent names and build ranked response
+        # Resolve every distinct agent's name/email/role in one batched
+        # show_many call instead of one sequential get_user call per agent.
+        users_by_id = await _get_users_batch(set(assignee_counts.keys()))
+
         agents = []
         for assignee_id, count in assignee_counts.most_common():
-            user_result = await get_user(assignee_id)
-            user_data = user_result.get("user", {}) if "error" not in user_result else {}
+            user_data = users_by_id.get(assignee_id, {})
             agents.append({
                 "agent_id": assignee_id,
                 "tickets_solved": count,
-                "name": user_data.get("name", "Unknown"),
-                "email": user_data.get("email", "Unknown"),
-                "role": user_data.get("role", "Unknown"),
+                "name": user_data.get("name") or "Unknown",
+                "email": user_data.get("email") or "Unknown",
+                "role": user_data.get("role") or "Unknown",
                 "sample_tickets": assignee_details[assignee_id][:3],
             })
 
