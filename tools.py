@@ -16,6 +16,7 @@ All functions return a Dict[str, Any] — either the successful result payload
 or a standardized error dict with 'type', 'message', and 'hint' keys.
 """
 
+import asyncio
 from typing import Dict, Any, List, Optional
 from collections import Counter
 from datetime import datetime
@@ -46,6 +47,55 @@ async def _get_user_name(user_id: int) -> Optional[str]:
         return None
 
 
+async def _get_users_batch(user_ids: set) -> Dict[int, Dict[str, Any]]:
+    """
+    Resolve multiple Zendesk user IDs to `{id, name, email, role}` in as few
+    round-trips as possible, using the allowlisted
+    `/api/v2/users/show_many.json` batch endpoint instead of one request per
+    user (the N+1 pattern `_get_user_name` has when called in a loop).
+
+    Zendesk's `show_many` endpoint accepts a comma-separated `ids` param and
+    caps out well above what any single tool call here needs, but chunks of
+    100 are used defensively in case a future caller passes a very large
+    ID set. Chunks are fetched concurrently via `asyncio.gather` rather than
+    sequentially. A chunk that fails to resolve (e.g. a transient error) is
+    treated as empty for that chunk rather than failing the whole batch --
+    callers already treat a missing/unresolved ID as "unknown", matching
+    `_get_user_name`'s existing "return None on failure" behavior.
+
+    Returns `{}` immediately for an empty `user_ids` (no request made).
+    """
+    if not user_ids:
+        return {}
+
+    ids_list = sorted(user_ids)
+    chunks = [ids_list[i : i + 100] for i in range(0, len(ids_list), 100)]
+
+    async def _fetch_chunk(chunk: list) -> list:
+        try:
+            result = await client.get(
+                "/api/v2/users/show_many.json",
+                params={"ids": ",".join(str(uid) for uid in chunk)},
+            )
+            return result.get("users", [])
+        except Exception:
+            return []
+
+    chunk_results = await asyncio.gather(*[_fetch_chunk(c) for c in chunks])
+
+    users_by_id: Dict[int, Dict[str, Any]] = {}
+    for users in chunk_results:
+        for user in users:
+            uid = user.get("id")
+            if uid is not None:
+                users_by_id[uid] = {
+                    "name": user.get("name"),
+                    "email": user.get("email"),
+                    "role": user.get("role"),
+                }
+    return users_by_id
+
+
 def _validate_ticket_query(query: str) -> None:
     """Raise ValueError if query doesn't include 'type:ticket'."""
     if "type:ticket" not in query:
@@ -58,10 +108,35 @@ def _validation_error(message: str, hint: str) -> Dict[str, Any]:
 
 
 def _zendesk_error_response(e: ZendeskError) -> Dict[str, Any]:
-    """Convert a ZendeskError to a standardized error dict, respecting mask_errors setting."""
-    if settings.mask_errors:
+    """
+    Convert a ZendeskError to a standardized error dict, respecting mask_errors setting.
+
+    The `type` field always reflects `e.error_type` rather than a hardcoded
+    string, so a distinctly-named failure condition (e.g.
+    `"reauthorization_required"`, raised by `zendesk_client.py`'s
+    `_request_headers` when the `AuthProvider` raises
+    `ReauthorizationRequired`) survives being wrapped in `ZendeskError` all
+    the way out to the tool's response envelope.
+
+    `settings.mask_errors` only masks the generic case, `e.error_type ==
+    "zendesk_error"` -- that's the only error_type that can legitimately
+    carry Zendesk-internal details (URLs, ticket data fragments, etc.)
+    worth hiding in production. Every other error_type is passed through
+    with its real `message`/`hint` regardless of `mask_errors`, because:
+      - its message has already been redacted at the source (e.g.
+        `redact_value` in `zendesk_client.py`'s `_request_headers`), so
+        masking it again would only destroy signal without protecting
+        anything, and
+      - its hint is static, non-secret, actionable guidance (e.g. "Run
+        oauth_authorize.py to reauthorize") that an Operator needs even in
+        production.
+    This is written generically over `error_type` rather than special-cased
+    to `"reauthorization_required"`, so future distinct error types
+    inherit the same pass-through behavior automatically.
+    """
+    if settings.mask_errors and e.error_type == "zendesk_error":
         return {"error": {"type": "zendesk_error", "message": "An internal error occurred", "hint": "Contact your administrator"}}
-    return {"error": {"type": "zendesk_error", "message": e.message, "hint": e.hint}}
+    return {"error": {"type": e.error_type, "message": e.message, "hint": e.hint}}
 
 
 # --- Ticket tools ---
@@ -95,13 +170,12 @@ async def search_tickets(query: str, page: int = 1, per_page: int = 25, resolve_
             if item.get("assignee_id"):
                 user_ids.add(item["assignee_id"])
 
-        # Resolve user names
+        # Resolve user names via one batched show_many call instead of one
+        # sequential request per distinct user ID.
         user_names = {}
         if resolve_names and user_ids:
-            for uid in user_ids:
-                name = await _get_user_name(uid)
-                if name:
-                    user_names[uid] = name
+            users_by_id = await _get_users_batch(user_ids)
+            user_names = {uid: u["name"] for uid, u in users_by_id.items() if u.get("name")}
 
         for item in result.get("results", []):
             requester_id = item.get("requester_id")
@@ -225,6 +299,12 @@ async def edit_ticket(ticket_id: int, fields: Dict[str, Any]) -> Dict[str, Any]:
         return _validation_error("fields must contain at least one recognised key", f"Recognised keys: {', '.join(sorted(RECOGNISED_FIELDS))}")
     if set(fields.keys()) & FORBIDDEN_FIELDS:
         return _validation_error("requester_id and submitter_id cannot be changed", "Remove these fields")
+    unrecognised = set(fields.keys()) - RECOGNISED_FIELDS
+    if unrecognised:
+        return _validation_error(
+            f"Unrecognised field(s): {', '.join(sorted(unrecognised))}",
+            f"Only these keys are supported: {', '.join(sorted(RECOGNISED_FIELDS))}. Remove unsupported fields and retry.",
+        )
     if "status" in fields and fields["status"] not in VALID_STATUSES:
         return _validation_error(f"Invalid status '{fields['status']}'", f"Must be one of: {', '.join(sorted(VALID_STATUSES))}")
     if "priority" in fields and fields["priority"] not in VALID_PRIORITIES:
@@ -439,24 +519,15 @@ async def remove_ticket_tags(ticket_id: int, tags: List[str]) -> Dict[str, Any]:
         return _validation_error("tags must be a non-empty list of strings", 'Example: ["spam", "duplicate"]')
 
     try:
-        # Zendesk uses DELETE with a body for tag removal
-        self = client
-        self._validate_path(f"/api/v2/tickets/{ticket_id}/tags.json")
-        response = await self._client.request(
-            "DELETE",
-            f"/api/v2/tickets/{ticket_id}/tags.json",
-            json={"tags": tags},
-            headers={"Content-Type": "application/json"},
-        )
-        if response.status_code == 429:
-            raise ZendeskError(429, "Rate limit exceeded", f"Retry after {response.headers.get('Retry-After', '60')} seconds")
-        response.raise_for_status()
-        result = response.json()
+        # Zendesk uses DELETE with a JSON body for tag removal. Routed
+        # through client.delete (which goes through the same AuthProvider
+        # as every other tool) rather than reaching into ZendeskClient's
+        # private _client, so this sends a correctly-authenticated request
+        # in both API-token and OAuth PKCE mode.
+        result = await client.delete(f"/api/v2/tickets/{ticket_id}/tags.json", {"tags": tags})
         logger.info("remove_ticket_tags", ticket_id=ticket_id, tags_removed=tags, outcome="success")
         return {"ticket_id": ticket_id, "tags": result.get("tags", [])}
     except ZendeskError as e:
         if e.status == 404:
             return {"error": {"type": "not_found", "message": e.message, "hint": "Verify the ticket ID"}}
         return _zendesk_error_response(e)
-    except Exception as e:
-        return {"error": {"type": "execution_error", "message": str(e), "hint": "Check ticket ID and tags"}}

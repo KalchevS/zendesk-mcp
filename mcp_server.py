@@ -1,20 +1,8 @@
 #!/usr/bin/env python3
-"""
-Zendesk MCP Server — Main entry point.
+"""Zendesk MCP server entrypoint.
 
-Uses the MCP Python SDK's low-level Server class with async tool handlers.
-Includes proper lifespan management for the HTTP client.
-
-The server exposes 27 tools across these categories:
-  - Ticket operations (count, search, get, audits, comments, edit, solve, bulk solve)
-  - User & Organization lookups
-  - View management
-  - Trigger inspection (business rules)
-  - Agent performance analysis
-
-Transports:
-  - stdio: Run directly as a subprocess (default)
-  - HTTP/SSE: See mcp_server_http.py for network deployment
+Provides asynchronous tool handlers over stdio. The HTTP/SSE transport lives
+in `mcp_server_http.py`.
 """
 
 import asyncio
@@ -26,6 +14,7 @@ from mcp.types import Tool, TextContent
 import mcp.server.stdio
 import structlog
 
+from redaction import configure_logging
 from zendesk_client import client
 from tools import (
     count_tickets, search_tickets, get_ticket, get_ticket_audits,
@@ -39,6 +28,10 @@ from tools_extra import (
     get_agent_performance_today, list_groups,
     list_automations, list_macros,
 )
+
+
+# Configure redaction before this process emits structured log events.
+configure_logging()
 
 logger = structlog.get_logger()
 
@@ -246,8 +239,23 @@ async def handle_call_tool(name: str, arguments: Any) -> list[TextContent]:
         return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
 
 
+async def prepare_auth() -> None:
+    """Load this process's authentication credentials before serving requests.
+
+    Awaits `client.auth.prepare()` on the module-level `client` singleton
+    rather than building a new provider, so the loaded credentials are
+    the ones every request actually uses. A failure here (e.g. the OAuth
+    credential store is unreadable) is left unhandled so startup aborts
+    instead of running unauthenticated.
+    """
+    await client.auth.prepare()
+
+
 async def run_stdio():
     """Run the MCP server over stdio with proper lifespan management."""
+    # Load credentials before opening the client or accepting requests.
+    await prepare_auth()
+
     # Open the async HTTP client before serving
     await client.open()
     try:

@@ -23,8 +23,13 @@ from starlette.routing import Route
 from starlette.responses import JSONResponse
 from mcp.server.sse import SseServerTransport
 
-from mcp_server import app as mcp_app
+from redaction import configure_logging
+from mcp_server import app as mcp_app, prepare_auth
 from zendesk_client import client
+
+# Configure redaction explicitly so this entrypoint doesn't depend on
+# another module's import order. Safe to call more than once.
+configure_logging()
 
 # SSE transport — /messages is where clients POST JSON-RPC requests
 sse = SseServerTransport("/messages")
@@ -32,7 +37,10 @@ sse = SseServerTransport("/messages")
 
 @asynccontextmanager
 async def lifespan(app):
-    """Manage the Zendesk HTTP client lifecycle: open on startup, close on shutdown."""
+    """Open the Zendesk HTTP client at startup and close it at shutdown."""
+    # Load credentials before serving requests. Startup failures abort the
+    # ASGI application rather than serving with unprepared credentials.
+    await prepare_auth()
     await client.open()
     yield
     await client.close()
@@ -70,7 +78,7 @@ starlette_app = Starlette(
 
 if __name__ == "__main__":
     host = os.environ.get("MCP_HOST", "0.0.0.0")
-    port = int(os.environ.get("MCP_PORT", "8080"))
+    port = int(os.environ.get("MCP_PORT", "8998"))
     print(f"Starting Zendesk MCP Server (HTTP/SSE) on {host}:{port}")
     print(f"  SSE endpoint:      http://{host}:{port}/sse")
     print(f"  Messages endpoint: http://{host}:{port}/messages")

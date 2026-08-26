@@ -11,13 +11,29 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "structlog>=24.1.0",
     "tenacity>=8.2.3",
-    "mcp>=1.0.0",
+    "mcp==1.29.1",
     "uvicorn>=0.27.0",
     "starlette>=0.36.0",
 ]
 
 [project.scripts]
 mcp-server-zendesk = "mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "hypothesis==6.165.10",
+    "respx==0.23.1",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = [
+    "live: opt-in integration tests that hit live services (deselected by default; run with -m live)",
+]
+addopts = "-q -m 'not live'"
 
 [build-system]
 requires = ["hatchling"]
